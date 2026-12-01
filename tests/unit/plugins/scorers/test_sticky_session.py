@@ -136,9 +136,11 @@ def test_sticky_session_stateful_turn1_kv_placement_and_early_spillover():
     sched = Scheduler.new_with_config(cfg)
 
     def _pick(prompt_tokens: int, candidates: list[Endpoint]) -> str:
-        return sched.run(_request("s1", prompt_tokens=prompt_tokens), candidates=candidates)[
-            0
-        ].endpoint.name
+        return str(
+            sched.run(_request("s1", prompt_tokens=prompt_tokens), candidates=candidates)[
+                0
+            ].endpoint.name
+        )
 
     # 1. Turn 1: unseen session lands on e1 (lowest KV=0.20 vs e0=0.85).
     eps = [_ep("e0", kv=0.85, wait=5, q=40), _ep("e1", kv=0.20, wait=0, q=10)]
