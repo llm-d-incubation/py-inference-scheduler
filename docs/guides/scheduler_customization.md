@@ -102,8 +102,11 @@ Scorers assign scores to replicas. Multiple scorers are normalized and weighted.
     *   `max_prefix_blocks` (int, default: `256`): Max blocks to index.
     *   `lru_capacity_per_server` (int, default: `31250`): Cache capacity per replica.
     *   `min_match_ratio` (float, default: `0.0`): Minimum fraction of prompt blocks the best replica must have cached for prefix scores to be used; below it, the request is treated as novel and routed to the least-loaded replicas. The default of `0` disables the threshold, so the least-loaded fallback only fires when no replica has any matching block.
-*   **`sticky_session`**: Scores one replica per session at `1.0` and every other replica at `0.0`. The replica is picked by rendezvous hashing of a request header, so a session keeps its replica while that replica stays a candidate. Requests without the header get no vote.
+*   **`sticky_session`**: Keeps all turns of a session on one replica (`1.0` for the home replica, `0.0` for all others). Requests without the header get no vote.
     *   `header_name` (string, required): The header that carries the session id. On verl, use `x-rls-session-id`, which the hook sets to the trajectory's request id.
+    *   `mode` (string, default: `"stateful"`): `"stateful"` abstains (`0.0` for all replicas) on unseen sessions so companion load scorers (`kv_cache`, `waiting_queue`, `least_queue`) place Turn 1 on the least-loaded replica, then pins Turns 2+ to that placement via `pre_request`. `"hash"` uses stateless rendezvous hashing (`sha256(session_id + endpoint)`) for multi-replica routers without shared session state.
+    *   `max_sessions` (int, default: `65536`): Maximum tracked sessions in `"stateful"` mode (LRU-evicted).
+    *   `spillover_max_prompt_tokens` (int, default: `0`): Optional early-turn spillover cap in `"stateful"` mode (`0` disables spillover). When positive, a seen session whose prompt is `<= spillover_max_prompt_tokens` abstains and migrates if its home replica is saturated (`kv >= spillover_kv_threshold` or `num_waiting_reqs >= spillover_waiting_threshold`, defaults `0.92` / `12`) and another replica has KV headroom (`kv <= spillover_target_kv_max`, default `0.65`). Deep turns above the token cap stay pinned to protect prefix caches.
 
 #### C. Generic Scorers (for benchmarking against current RL sampling routing)
 *   **`round_robin`**: Cycles through replicas sequentially.
