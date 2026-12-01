@@ -57,7 +57,7 @@ def test_sticky_session_missing_or_empty_header_returns_zero_scores():
 
 
 def test_sticky_session_uses_case_insensitive_header_lookup():
-    scorer = StickySessionScorer(header_name="X-Sticky-Session")
+    scorer = StickySessionScorer(header_name="X-Sticky-Session", mode="hash")
     pods = _pods("ep1", "ep2", "ep3")
     lower = LLMRequest(request_id="request-1", headers={_HEADER_NAME: "tenant-a"})
     mixed = LLMRequest(
@@ -72,7 +72,7 @@ def test_sticky_session_uses_case_insensitive_header_lookup():
 
 
 def test_sticky_session_accepts_opaque_identifier_formats():
-    scorer = StickySessionScorer(header_name=_HEADER_NAME)
+    scorer = StickySessionScorer(header_name=_HEADER_NAME, mode="hash")
     pods = _pods("ep1", "ep2", "ep3")
     request = _request("tenant/a:chat#42")
 
@@ -84,7 +84,7 @@ def test_sticky_session_accepts_opaque_identifier_formats():
 
 
 def test_sticky_session_remaps_only_when_winner_is_removed():
-    scorer = StickySessionScorer(header_name=_HEADER_NAME)
+    scorer = StickySessionScorer(header_name=_HEADER_NAME, mode="hash")
     pods = _pods("ep1", "ep2", "ep3", "ep4")
     request = _request("tenant-a")
 
