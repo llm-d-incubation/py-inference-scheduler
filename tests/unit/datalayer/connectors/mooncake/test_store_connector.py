@@ -22,18 +22,34 @@ import pytest
 # vLLM is an engine-runtime dependency required by these tests.
 pytest.importorskip("vllm")
 
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
-    ChunkedTokenDatabase,
-    KeyMetadata,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (
-    MooncakeStoreScheduler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
-    KVCacheStoreSendingThread,
-    MooncakeStoreCoordinator,
-    MooncakeStoreWorker,
-)
+try:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        ChunkedTokenDatabase,
+        KeyMetadata,
+        MooncakeStoreConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
+        MooncakeStoreScheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
+        KVCacheStoreSendingThread,
+        MooncakeStoreCoordinator,
+        MooncakeStoreWorker,
+    )
+except ImportError:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+        ChunkedTokenDatabase,
+        KeyMetadata,
+        MooncakeStoreConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (
+        MooncakeStoreScheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+        KVCacheStoreSendingThread,
+        MooncakeStoreCoordinator,
+        MooncakeStoreWorker,
+    )
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
@@ -80,20 +96,37 @@ class FakeMooncakeStore:
         return [result] * len(keys)
 
 
+def _make_coordinator() -> MooncakeStoreCoordinator:
+    spec = FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=8, head_size=64, dtype=None)
+    return MooncakeStoreCoordinator(
+        [KVCacheGroupSpec(["layer0"], spec)],
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+
+
 def _scheduler_connector(pool: BlockPool) -> MooncakeStoreConnector:
     # Scheduler half with the attributes build_connector_meta and
-    # update_connector_output read on vLLM 0.29; the lookup client is never used.
+    # update_connector_output read on vLLM 0.29 and 0.34+. The lookup client is never used.
     sched = object.__new__(MooncakeStoreScheduler)
     sched.kv_role = "kv_both"
     sched.save_decode_cache = False  # what the overscheduling guide sets
     sched.enable_kv_events = False
+    sched.enable_partial_hash_hits = False
+    sched._capacity_only = False
     sched._block_size = BLOCK_SIZE
     sched._hash_block_size = BLOCK_SIZE
+    sched._store_group_ids = (0,)
+    sched._store_group_id_by_kv_cache_group_id = {0: 0}
+    sched._store_coord = _make_coordinator()
+    sched.client = SimpleNamespace(discard=lambda _req_id: None)
     sched.kv_cache_config = SimpleNamespace(select_transfer_block_ids=tuple)
     sched.load_specs = {}
     sched._request_trackers = {}
     sched._unfinished_requests = {}
     sched._unfinished_request_ids = set()
+    sched._finished_partial_tail_metas = {}
+    sched._finished_lookahead_metas = {}
     sched._gpu_block_pool = pool
     sched._num_workers = 1
     sched._next_store_job_id = 0
@@ -108,15 +141,12 @@ def _scheduler_connector(pool: BlockPool) -> MooncakeStoreConnector:
 
 def _worker_connector(store: FakeMooncakeStore) -> MooncakeStoreConnector:
     # Worker half: the real send thread over one full-attention group, run inline.
-    spec = FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=8, head_size=64, dtype=None)
-    coord = MooncakeStoreCoordinator(
-        [KVCacheGroupSpec(["layer0"], spec)],
-        scheduler_block_size=BLOCK_SIZE,
-        hash_block_size=BLOCK_SIZE,
-    )
-    db = ChunkedTokenDatabase(KeyMetadata("test-model", 0, 0, 0, 0), block_size=BLOCK_SIZE)
-    db.set_kv_caches_base_addr([0x1000])
-    db.set_block_len([BLOCK_BYTES])
+    coord = _make_coordinator()
+    # Second positional argument is block_size on vLLM 0.29 and chunk_size on vLLM 0.34+.
+    db = ChunkedTokenDatabase(KeyMetadata("test-model", 0, 0, 0, 0), BLOCK_SIZE)
+    layout = getattr(db, "store_layout", db)
+    layout.set_kv_caches_base_addr([0x1000])
+    layout.set_block_len([BLOCK_BYTES])
     send_thread = KVCacheStoreSendingThread(
         store=store,
         coord=coord,
@@ -139,6 +169,16 @@ def _worker_connector(store: FakeMooncakeStore) -> MooncakeStoreConnector:
     return conn
 
 
+def _block_state(block_ids: list[int]) -> KVConnectorBlockState:
+    if hasattr(KVConnectorBlockState, "get_block_ids"):
+        return KVConnectorBlockState(
+            req_ids={REQ_ID},
+            resolve_block_ids=lambda _req_id: (block_ids,),
+            boundary_state_offloads={},
+        )
+    return KVConnectorBlockState(block_ids={REQ_ID: (block_ids,)}, boundary_state_offloads={})
+
+
 def _prefill_step(block_ids: list[int], num_computed: int, num_new: int) -> SimpleNamespace:
     """Scheduler output for a step that prefills `num_new` more prompt tokens."""
     cached_reqs = SimpleNamespace(
@@ -151,7 +191,7 @@ def _prefill_step(block_ids: list[int], num_computed: int, num_new: int) -> Simp
                 req_id=REQ_ID,
                 num_computed_tokens=0,
                 prompt_token_ids=list(range(PROMPT_LEN)),
-                prefill_token_ids=None,
+                prefill_token_ids=list(range(PROMPT_LEN)),
                 block_ids=(block_ids,),
             )
         )
@@ -166,16 +206,14 @@ def _prefill_step(block_ids: list[int], num_computed: int, num_new: int) -> Simp
         scheduled_cached_reqs=cached_reqs,
         num_scheduled_tokens={REQ_ID: num_new},
         total_num_scheduled_tokens=num_new,
-        kv_connector_block_state=KVConnectorBlockState(
-            block_ids={REQ_ID: (block_ids,)}, boundary_state_offloads={}
-        ),
+        kv_connector_block_state=_block_state(block_ids),
     )
 
 
 def _start_turn(store: FakeMooncakeStore, chunks: tuple[int, ...] = (PROMPT_LEN,)):
     """Prefill one turn's prompt in `chunks`, queue each step's store job, then end the turn.
 
-    On vLLM 0.29 request_finished never delays the free, so once the turn ends the
+    On vLLM 0.29+ request_finished never delays the free, so once the turn ends the
     store jobs' references are all that keep its blocks out of the free queue.
     """
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=BLOCK_SIZE)
@@ -191,6 +229,7 @@ def _start_turn(store: FakeMooncakeStore, chunks: tuple[int, ...] = (PROMPT_LEN,
     request = SimpleNamespace(
         request_id=REQ_ID,
         all_token_ids=list(range(PROMPT_LEN)),
+        num_prompt_tokens=PROMPT_LEN,
         block_hashes=[b"h0", b"h1"],
     )
     turn.sched_conn.connector_scheduler.update_state_after_alloc(
@@ -289,3 +328,85 @@ def test_retries_stop_and_release_the_blocks():
     assert turn.send_thread.request_queue.empty()
     assert len(store.put_batches) == 1 + SAVE_RETRIES
     assert not store.stored
+
+
+def _mock_worker_step_connector(*, no_forward_step: bool):
+    """Worker connector recording start_load_kv and wait_for_save calls on one step."""
+    calls: list[str] = []
+    worker = SimpleNamespace(
+        start_load_kv=lambda meta: calls.append("load"),
+        wait_for_save=lambda meta: calls.append("save"),
+        close=lambda: None,
+    )
+    meta = MooncakeStoreConnectorMetadata(set(), set())
+    meta.rls_no_forward_step = no_forward_step
+    conn = object.__new__(MooncakeStoreConnector)
+    conn.connector_scheduler = None
+    conn.connector_worker = worker
+    conn.bind_connector_metadata(meta)
+    return conn, calls
+
+
+def test_no_forward_step_runs_wait_for_save_once():
+    # vLLM 0.29 calls start_load_kv and skips wait_for_save on a no-forward step.
+    conn_v29, calls_v29 = _mock_worker_step_connector(no_forward_step=True)
+    conn_v29.start_load_kv(forward_context=None)
+    assert calls_v29 == ["load", "save"]
+
+    # vLLM 0.34+ ActiveKVConnector.no_forward() calls both start_load_kv and wait_for_save.
+    # Submitting the same store_job_id twice would assert in update_connector_output.
+    conn_v34, calls_v34 = _mock_worker_step_connector(no_forward_step=True)
+    conn_v34.start_load_kv(forward_context=None)
+    conn_v34.wait_for_save()
+    assert calls_v34 == ["load", "save"]
+
+
+def test_forward_step_defers_wait_for_save():
+    conn, calls = _mock_worker_step_connector(no_forward_step=False)
+    conn.start_load_kv(forward_context=None)
+    assert calls == ["load"]
+    conn.wait_for_save()
+    assert calls == ["load", "save"]
+
+
+def test_local_hit_skips_store_lookup_and_discards_prefetch():
+    discarded: list[str] = []
+    lookup_calls: list[str] = []
+
+    class FakeClient:
+        def lookup(self, req_id, num_tokens, block_hashes, *, non_block=False):
+            lookup_calls.append(req_id)
+            return SimpleNamespace(hit_length=PROMPT_LEN, tail_key_boundaries=())
+
+        def discard(self, req_id):
+            discarded.append(req_id)
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=BLOCK_SIZE)
+    conn = _scheduler_connector(pool)
+    sched = conn.connector_scheduler
+    sched.enable_lookup = True
+    sched.load_async = True
+    sched.lookup_async = False
+    sched.client = FakeClient()
+
+    # Prompt of 35 tokens with block_size=16 -> at most 32 tokens can come from the store.
+    req = SimpleNamespace(
+        request_id="req-local-hit",
+        num_tokens=PROMPT_LEN + 3,
+        block_hashes=[b"h0", b"h1"],
+    )
+    assert conn.get_num_new_matched_tokens(req, num_computed_tokens=PROMPT_LEN) == (0, False)
+    assert lookup_calls == []
+    assert discarded == ["req-local-hit"]
+
+    # Only 1 block locally cached -> must query the store for the remaining block.
+    req_partial = SimpleNamespace(
+        request_id="req-partial-hit",
+        num_tokens=PROMPT_LEN + 3,
+        block_hashes=[b"h0", b"h1"],
+    )
+    assert conn.get_num_new_matched_tokens(req_partial, num_computed_tokens=BLOCK_SIZE) == (
+        BLOCK_SIZE,
+        True,
+    )
+    assert lookup_calls == ["req-partial-hit"]
