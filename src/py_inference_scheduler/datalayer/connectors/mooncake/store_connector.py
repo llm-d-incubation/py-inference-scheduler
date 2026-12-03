@@ -22,18 +22,32 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
-    MooncakeStoreConnector as UpstreamMooncakeStoreConnector,
-)
+
+try:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+        MooncakeStoreConnector as UpstreamMooncakeStoreConnector,
+    )
+except ImportError:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
+        MooncakeStoreConnector as UpstreamMooncakeStoreConnector,
+    )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     import torch
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import ReqMeta
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
-        KVCacheStoreSendingThread,
-    )
+
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ReqMeta
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
+            KVCacheStoreSendingThread,
+        )
+    except ImportError:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import ReqMeta
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+            KVCacheStoreSendingThread,
+        )
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +56,13 @@ SAVE_RETRIES = 2
 
 
 class MooncakeStoreConnector(UpstreamMooncakeStoreConnector):
-    """vLLM's Mooncake store connector with three fixes it needs on vLLM 0.29.
+    """vLLM's Mooncake store connector with fixes for multi-engine RL rollouts.
 
+    Compatible with vLLM 0.29 through 0.34+ (including the mooncake_store module layout):
     - Engines on the same host each get their own lookup socket.
-    - Store jobs from a step with no forward pass still run, so their KV blocks are freed.
+    - Store jobs from a step with no forward pass still run on vLLM 0.29, and never double-run on
+      vLLM 0.34+ where ActiveKVConnector.no_forward() calls wait_for_save() itself.
+    - Local prefix-cache hits that cover every alignable token skip the Mooncake lookup RPC.
     - A store job whose put fails is retried before its KV blocks are released.
     """
 
@@ -70,18 +87,47 @@ class MooncakeStoreConnector(UpstreamMooncakeStoreConnector):
             send_thread._record_operation_cb = retry.record_operation
             send_thread.finish_store_job = retry.finish_store_job  # type: ignore[method-assign]
 
+    def get_num_new_matched_tokens(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+    ) -> tuple[int | None, bool]:
+        """Skip the store lookup when local KV already covers every alignable prompt token."""
+        sched = self.connector_scheduler
+        if sched is not None:
+            align = sched._lookup_align() if hasattr(sched, "_lookup_align") else sched._block_size
+            max_external_tokens = request.num_tokens // align * align
+            if num_computed_tokens >= max_external_tokens:
+                client = getattr(sched, "client", None)
+                if client is not None and hasattr(client, "discard"):
+                    client.discard(request.request_id)
+                return 0, False
+        matched: tuple[int | None, bool] = super().get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+        return matched
+
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = super().build_connector_meta(scheduler_output)
         # The worker side reads this in start_load_kv.
         meta.rls_no_forward_step = scheduler_output.total_num_scheduled_tokens == 0  # type: ignore[attr-defined]
         return meta
 
+    def wait_for_save(self) -> None:
+        meta = self._get_connector_metadata()
+        if getattr(meta, "_rls_wait_for_save_done", False):
+            return
+        if meta is not None:
+            meta._rls_wait_for_save_done = True  # type: ignore[attr-defined]
+        super().wait_for_save()
+
     def start_load_kv(self, forward_context: object, **kwargs: object) -> None:  # type: ignore[override]
         super().start_load_kv(forward_context, **kwargs)
-        # vLLM skips wait_for_save on a step with no forward pass, but upstream queues store jobs
-        # only there, so their blocks would stay pinned. Queue them on exactly those steps.
+        # vLLM 0.29 skips wait_for_save on a step with no forward pass, so queue store jobs here.
+        # vLLM 0.34+ calls wait_for_save in ActiveKVConnector.no_forward() right after this, and
+        # the per-step guard in wait_for_save ensures each store job is enqueued strictly once.
         if getattr(self._get_connector_metadata(), "rls_no_forward_step", False):
-            super().wait_for_save()
+            self.wait_for_save()
 
 
 class _FailedSaveRetry:

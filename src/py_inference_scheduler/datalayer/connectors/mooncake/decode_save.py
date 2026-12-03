@@ -19,13 +19,23 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
-    MooncakeStoreConnector,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
-    MooncakeStoreConnectorMetadata,
-    ReqMeta,
-)
+
+try:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+        MooncakeStoreConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeStoreConnectorMetadata,
+        ReqMeta,
+    )
+except ImportError:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
+        MooncakeStoreConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+        MooncakeStoreConnectorMetadata,
+        ReqMeta,
+    )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request

@@ -31,7 +31,7 @@ Overscheduling is a price/performance tool: the same rollout needs fewer GPUs.
 | Component | Requirement |
 |---|---|
 | verl | 0.9.x, with the py-inference-scheduler hook set up as in the [verl integration guide](../../integration/verl/README.md) |
-| vLLM | 0.29 rollout engines. `kv_saturation` reads each engine's KV capacity from vLLM. |
+| vLLM | 0.29 or 0.34+ rollout engines. `kv_saturation` reads each engine's KV capacity from vLLM. |
 | Mooncake | `mooncake-transfer-engine-cuda13` 0.3.13.post1, which the vLLM 0.29 image ships, and a Mooncake master of the same version |
 | Network | RDMA between nodes, for cross-node transfer |
 
@@ -104,7 +104,7 @@ Add these overrides to the verl command:
 +actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector_extra_config.save_decode_cache=false
 ```
 
-- Keep `kv_connector_module_path`, or vLLM loads its own connector of the same name, which lacks two fixes this setup needs on vLLM 0.29.
+- Keep `kv_connector_module_path`, or vLLM loads its own connector of the same name, which lacks the per-instance lookup socket, local-hit lookup short-circuit, no-forward step save guard, and failed-put retry fixes.
 - Keep `save_decode_cache=false`, or engines can stall under KV pressure.
 
 Set these on every Ray worker, in the job's runtime env `env_vars` or the pod spec:
