@@ -173,17 +173,15 @@ class PrefixCacheScorer:
             return dict.fromkeys(pods.keys(), 0.0)
 
         scores: dict[str, float] = {}
-        max_score = 0.0
         for h in hashes:
             servs = self.indexer.get(h)
             for name in servs:
                 if name not in pods:
                     continue
-                if name not in scores:
-                    scores[name] = 1.0
-                else:
-                    scores[name] += 1
-                    max_score = max(max_score, scores[name])
+                scores[name] = scores.get(name, 0.0) + 1.0
+        # Taken over every endpoint with a hit, so one with a single matching
+        # block (a fully cached one-block prompt, say) counts toward coverage.
+        max_score = max(scores.values(), default=0.0)
 
         # If a novel prompt has no matching prefixes, route to the least-loaded servers.
         if len(scores) == 0 or max_score < (total * self.min_match_ratio):
