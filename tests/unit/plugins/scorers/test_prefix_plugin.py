@@ -59,6 +59,44 @@ def test_indexer_reset_clears_all_mappings():
     assert idx.get(5) == {"s3"}
 
 
+def test_indexer_readd_refreshes_recency():
+    idx = PrefixIndexer(lru_capacity_per_server=3)
+    idx.add([1, 2, 3], "s1")
+    # Hash 1 is used again, so it is now the most recently used entry.
+    idx.add([1], "s1")
+    idx.add([4], "s1")
+
+    # Hash 2 is the least recently used one and is evicted, not hash 1.
+    assert idx.get(1) == {"s1"}
+    assert idx.get(2) == set()
+    assert idx.get(3) == {"s1"}
+    assert idx.get(4) == {"s1"}
+
+
+def test_prefix_cache_scorer_keeps_shared_prefix_under_capacity():
+    block_size = 4
+    scorer = PrefixCacheScorer(
+        block_size=block_size, max_prefix_blocks=10, lru_capacity_per_server=4
+    )
+    shared = "SYSPROMPT..."  # three blocks every request starts with
+    endpoints = {"ep1": Endpoint(name="ep1"), "ep2": Endpoint(name="ep2")}
+
+    # Each request shares the prefix and adds one unique block; ep1 serves
+    # them all, so its indexer is at capacity after the second request.
+    for i in range(3):
+        body = shared + f"u{i:03d}"
+        req = LLMRequest(request_id=f"r{i}", target_model="m", headers={}, body=body)
+        hashes = _hash_prompt_bytes("m", body.encode("utf-8"), block_size, 10)
+        assert len(hashes) == 4
+        scorer.add_prefixes_for_server("ep1", hashes)
+
+    # A new request with the same prefix still finds it on ep1.
+    req = LLMRequest(request_id="r-new", target_model="m", headers={}, body=shared + "zzzz")
+    scores = scorer.score(CycleState(), req, endpoints)
+    assert scores.get("ep1", 0.0) == 0.75
+    assert scores.get("ep2", 0.0) == 0.0
+
+
 def test_prefix_cache_scorer_reset_drops_routing_hints():
     scorer = PrefixCacheScorer(block_size=4, max_prefix_blocks=10)
     body = "abcdefghijkl"

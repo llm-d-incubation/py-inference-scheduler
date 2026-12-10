@@ -40,9 +40,13 @@ class PrefixIndexer:
             if h not in self._hash_to_servers:
                 self._hash_to_servers[h] = set()
             self._hash_to_servers[h].add(server)
+            # Re-adding a hash the server already holds marks it as recently
+            # used, so a prefix every request shares (a system prompt, say)
+            # is not the first to go when the server reaches capacity.
             self._server_to_hashes[server][h] = None
+            self._server_to_hashes[server].move_to_end(h)
 
-        # Evict oldest entries
+        # Evict least recently used entries
         while len(self._server_to_hashes[server]) > self._lru_capacity_per_server:
             old_h, _ = self._server_to_hashes[server].popitem(last=False)
             servs = self._hash_to_servers.get(old_h)
