@@ -167,6 +167,42 @@ def test_prefix_cache_scorer_half_coverage_is_not_novel():
     assert scores == {"ep1": 0.5}
 
 
+def test_prefix_cache_scorer_single_block_full_match_is_not_novel():
+    """A one-block prompt fully cached on an endpoint keeps prefix affinity
+    instead of falling back to least-loaded."""
+    scorer = PrefixCacheScorer(block_size=4, max_prefix_blocks=10, min_match_ratio=0.5)
+    body = "abcd"  # 1 block
+    req = LLMRequest(request_id="r1", target_model="m", headers={}, body=body)
+    hashes = _hash_prompt_bytes(req.target_model, body.encode("utf-8"), 4, 10)
+    assert len(hashes) == 1
+
+    # ep1 holds the only block: full coverage. ep2 is idle and would win
+    # the least-loaded fallback.
+    scorer.add_prefixes_for_server("ep1", hashes)
+    endpoints = {"ep1": Endpoint(name="ep1"), "ep2": Endpoint(name="ep2")}
+
+    scores = scorer.score(CycleState(), req, endpoints)
+
+    assert scores == {"ep1": 1.0}
+
+
+def test_prefix_cache_scorer_single_hit_counts_toward_threshold():
+    """An endpoint matching exactly one block counts toward min_match_ratio."""
+    scorer = PrefixCacheScorer(block_size=4, max_prefix_blocks=10, min_match_ratio=0.5)
+    body = "abcdefgh"  # 2 blocks
+    req = LLMRequest(request_id="r1", target_model="m", headers={}, body=body)
+    hashes = _hash_prompt_bytes(req.target_model, body.encode("utf-8"), 4, 10)
+    assert len(hashes) == 2
+
+    # ep1 holds 1 of 2 blocks: coverage exactly at the threshold.
+    scorer.add_prefixes_for_server("ep1", hashes[:1])
+    endpoints = {"ep1": Endpoint(name="ep1"), "ep2": Endpoint(name="ep2")}
+
+    scores = scorer.score(CycleState(), req, endpoints)
+
+    assert scores == {"ep1": 0.5}
+
+
 def test_prefix_cache_scorer_min_match_ratio_is_configurable():
     """min_match_ratio moves the novel-prompt threshold in both directions."""
     body = "abcdefghijklmnopqrstuvwx"  # 6 blocks at block_size=4
