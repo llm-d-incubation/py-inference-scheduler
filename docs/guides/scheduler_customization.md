@@ -112,7 +112,7 @@ Scorers assign scores to replicas. Multiple scorers are normalized and weighted.
 
 ### Pickers
 Pickers choose the final replica from the scored list.
-*   **`max_score`**: Always selects the replica with the highest combined score (default).
+*   **`max_score`**: Always selects the replica with the highest combined score (default). Replicas tied for the highest score take turns, so an idle or evenly loaded fleet shares traffic instead of sending it all to the first replica.
 *   **`random`**: Introduces entropy by picking randomly from the top $N$ replicas.
     *   `max_num` (int, default: `1`): The size of the top-candidate pool to pick from.
 
